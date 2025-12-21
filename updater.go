@@ -85,7 +85,7 @@ func main() {
 	logAccordion.Close(0)
 
 	// 5. DEFINITIONS
-	// IMPORTANT: We now use standard 'sudo' but we will swap it to 'sudo -A' dynamically
+	// IMPORTANT: We use 'sudo' here. The code below injects '-S' automatically.
 	allManagers := []ManagerDef{
 		{"apt", "APT (Sync)", "sudo", []string{"apt", "update"}},
 		{"apt", "APT (Upgrade)", "sudo", []string{"apt", "upgrade", "-y"}},
@@ -127,25 +127,7 @@ func main() {
 		safeAppendLog("=========================================")
 
 		go func() {
-			// --- SETUP ASKPASS HELPER ---
-			// We create a temporary script that just echoes the password.
-			// This allows sudo to run without a terminal.
-			askpassPath := filepath.Join(os.TempDir(), "updater_askpass.sh")
-			// Create the script content: #!/bin/sh \n echo "password"
-			scriptContent := fmt.Sprintf("#!/bin/sh\necho \"%s\"\n", userPassword)
-
-			// Write file with execution permissions (0700 - only owner can read/exec)
-			if err := os.WriteFile(askpassPath, []byte(scriptContent), 0700); err != nil {
-				safeAppendLog("[ERROR] Could not create auth helper: " + err.Error())
-				return
-			}
-			// Ensure we delete it when this function finishes
-			defer os.Remove(askpassPath)
-
-			// Set Environment Variable so sudo knows where to find it
-			os.Setenv("SUDO_ASKPASS", askpassPath)
-
-			// --- PRE-FLIGHT CHECK ---
+			// --- PRE-FLIGHT CHECK (Fix Locks) ---
 			lockPath := "/var/lib/pacman/db.lck"
 			if _, err := os.Stat(lockPath); err == nil {
 				safeAppendLog("\n[WARNING] Found " + lockPath)
@@ -155,9 +137,15 @@ func main() {
 				if err := checkCmd.Run(); err != nil {
 					safeAppendLog("[FIX] Pacman is not running. Removing stale lock file...")
 
-					// Use sudo -A (AskPass)
 					//nosec G204
-					rmCmd := exec.Command("sudo", "-A", "rm", lockPath)
+					rmCmd := exec.Command("sudo", "-S", "rm", lockPath)
+
+					// Manual Pipe Handling for Stabilitiy
+					stdin, _ := rmCmd.StdinPipe()
+					go func() {
+						defer stdin.Close()
+						io.WriteString(stdin, userPassword+"\n")
+					}()
 
 					if output, err := rmCmd.CombinedOutput(); err != nil {
 						safeAppendLog("[ERROR] Failed to remove lock: " + string(output))
@@ -204,16 +192,35 @@ func main() {
 				// Setup Command
 				finalArgs := task.Args
 
-				// If command is sudo, switch to 'sudo -A' (AskPass)
-				// This ignores stdin and uses our helper script instead
+				// FORCE "-S" (Stdin) mode for sudo commands
+				// This replaces the failed "-A" (AskPass) attempt
 				if task.Cmd == "sudo" {
-					// Prepend -A to arguments
-					finalArgs = append([]string{"-A"}, task.Args...)
+					// Prepend -S (read password from stdin)
+					// Prepend -p '' (empty prompt to keep logs clean)
+					finalArgs = append([]string{"-S", "-p", ""}, task.Args...)
 				}
 
 				//nosec G204 -- Trusted inputs
 				cmd := exec.Command(task.Cmd, finalArgs...)
-				cmd.Env = os.Environ() // Important: Pass the SUDO_ASKPASS env var
+				cmd.Env = os.Environ()
+
+				// MANUAL PIPE MANAGEMENT (The Fix for Sudo-RS/Desktop)
+				// We create the pipe, write the password, and CLOSE it.
+				// Closing the pipe is what tells sudo "That's the whole password, go!"
+				if task.Cmd == "sudo" {
+					stdinPipe, err := cmd.StdinPipe()
+					if err != nil {
+						safeAppendLog("!!! INTERNAL ERROR: Failed to create stdin pipe: " + err.Error())
+						success = false
+						continue
+					}
+
+					// Write password in a goroutine so it doesn't block
+					go func() {
+						defer stdinPipe.Close() // CRITICAL: Close pipe after writing
+						io.WriteString(stdinPipe, userPassword+"\n")
+					}()
+				}
 
 				stdout, errOut := cmd.StdoutPipe()
 				if errOut != nil {
@@ -276,13 +283,21 @@ func main() {
 
 	// --- AUTH FLOW ---
 	trySudo := func(password string) bool {
-		// Verify password using the standard -S (stdin) method first
-		// This is just a check, it doesn't affect the execution method later
+		// Verify password using -S (stdin)
 		//nosec G204
 		cmd := exec.Command("sudo", "-S", "-v")
-		cmd.Stdin = strings.NewReader(password + "\n")
-		err := cmd.Run()
-		return err == nil
+
+		stdinPipe, err := cmd.StdinPipe()
+		if err != nil {
+			return false
+		}
+
+		go func() {
+			defer stdinPipe.Close()
+			io.WriteString(stdinPipe, password+"\n")
+		}()
+
+		return cmd.Run() == nil
 	}
 
 	startAuthFlow := func() {
@@ -308,7 +323,7 @@ func main() {
 				executeUpdates(password)
 			} else {
 				_ = statusData.Set("Incorrect password.")
-				dialog.ShowError(fmt.Errorf("incorrect password. Please try again"), myWindow)
+				dialog.ShowError(fmt.Errorf("Incorrect password. Please try again."), myWindow)
 			}
 		}, myWindow)
 
