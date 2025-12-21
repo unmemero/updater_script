@@ -37,7 +37,6 @@ func main() {
 	if err != nil {
 		homeDir = os.TempDir()
 	}
-	// filepath.Clean removes double slashes or dots to make the path safe
 	historyFile = filepath.Clean(filepath.Join(homeDir, ".universal_updater_last_run"))
 
 	// 2. App Setup
@@ -52,7 +51,7 @@ func main() {
 	lastUpdateData := binding.NewString()
 
 	_ = statusData.Set("System checks ready.")
-	
+
 	if savedDate, err := loadLastUpdate(); err == nil {
 		_ = lastUpdateData.Set("Last Successful Update: " + savedDate)
 	} else {
@@ -86,8 +85,10 @@ func main() {
 	logAccordion.Close(0)
 
 	// 5. DEFINITIONS
+	// IMPORTANT: We now use standard 'sudo' but we will swap it to 'sudo -A' dynamically
 	allManagers := []ManagerDef{
-		{"apt", "APT", "sudo", []string{"apt", "update", "&&", "sudo", "apt", "upgrade", "-y"}},
+		{"apt", "APT (Sync)", "sudo", []string{"apt", "update"}},
+		{"apt", "APT (Upgrade)", "sudo", []string{"apt", "upgrade", "-y"}},
 		{"pacman", "Pacman", "sudo", []string{"pacman", "-Syu", "--noconfirm"}},
 		{"dnf", "DNF", "sudo", []string{"dnf", "upgrade", "-y"}},
 		{"zypper", "Zypper", "sudo", []string{"zypper", "update", "-y"}},
@@ -95,7 +96,8 @@ func main() {
 		{"snap", "Snap", "sudo", []string{"snap", "refresh"}},
 		{"yay", "Yay (AUR)", "yay", []string{"-Syu", "--noconfirm"}},
 		{"paru", "Paru (AUR)", "paru", []string{"-Syu", "--noconfirm"}},
-		{"apk", "APK", "sudo", []string{"apk", "update", "&&", "sudo", "apk", "upgrade"}},
+		{"apk", "APK (Sync)", "sudo", []string{"apk", "update"}},
+		{"apk", "APK (Upgrade)", "sudo", []string{"apk", "upgrade"}},
 		{"eopkg", "Eopkg", "sudo", []string{"eopkg", "up", "-y"}},
 		{"xbps-install", "XBPS", "sudo", []string{"xbps-install", "-Su", "-y"}},
 	}
@@ -112,7 +114,7 @@ func main() {
 	}
 
 	// CORE UPDATE LOOP
-	executeUpdates := func() {
+	executeUpdates := func(userPassword string) {
 		start := time.Now()
 
 		_ = statusData.Set("Scanning for package managers...")
@@ -125,18 +127,38 @@ func main() {
 		safeAppendLog("=========================================")
 
 		go func() {
-			// --- PRE-FLIGHT CHECK (Fix Locks) ---
+			// --- SETUP ASKPASS HELPER ---
+			// We create a temporary script that just echoes the password.
+			// This allows sudo to run without a terminal.
+			askpassPath := filepath.Join(os.TempDir(), "updater_askpass.sh")
+			// Create the script content: #!/bin/sh \n echo "password"
+			scriptContent := fmt.Sprintf("#!/bin/sh\necho \"%s\"\n", userPassword)
+
+			// Write file with execution permissions (0700 - only owner can read/exec)
+			if err := os.WriteFile(askpassPath, []byte(scriptContent), 0700); err != nil {
+				safeAppendLog("[ERROR] Could not create auth helper: " + err.Error())
+				return
+			}
+			// Ensure we delete it when this function finishes
+			defer os.Remove(askpassPath)
+
+			// Set Environment Variable so sudo knows where to find it
+			os.Setenv("SUDO_ASKPASS", askpassPath)
+
+			// --- PRE-FLIGHT CHECK ---
 			lockPath := "/var/lib/pacman/db.lck"
 			if _, err := os.Stat(lockPath); err == nil {
 				safeAppendLog("\n[WARNING] Found " + lockPath)
-				
-				// Check if pacman is truly running
-				// //nosec G204 -- We trust the hardcoded string "pgrep"
+
+				//nosec G204
 				checkCmd := exec.Command("pgrep", "-x", "pacman")
 				if err := checkCmd.Run(); err != nil {
 					safeAppendLog("[FIX] Pacman is not running. Removing stale lock file...")
-					// //nosec G204 -- We trust the hardcoded string "rm"
-					rmCmd := exec.Command("sudo", "rm", lockPath)
+
+					// Use sudo -A (AskPass)
+					//nosec G204
+					rmCmd := exec.Command("sudo", "-A", "rm", lockPath)
+
 					if output, err := rmCmd.CombinedOutput(); err != nil {
 						safeAppendLog("[ERROR] Failed to remove lock: " + string(output))
 					} else {
@@ -180,24 +202,18 @@ func main() {
 				safeAppendLog("-----------------------------------------")
 
 				// Setup Command
-				var cmd *exec.Cmd
-				useShell := false
-				for _, arg := range task.Args {
-					if arg == "&&" {
-						useShell = true
-						break
-					}
+				finalArgs := task.Args
+
+				// If command is sudo, switch to 'sudo -A' (AskPass)
+				// This ignores stdin and uses our helper script instead
+				if task.Cmd == "sudo" {
+					// Prepend -A to arguments
+					finalArgs = append([]string{"-A"}, task.Args...)
 				}
 
-				if useShell {
-					fullCmd := task.Cmd + " " + strings.Join(task.Args, " ")
-					//nosec G204 -- Variables come from hardcoded struct, not user input
-					cmd = exec.Command("sh", "-c", fullCmd) //nosec G204
-				} else {
-					//nosec G204 -- Variables come from hardcoded struct, not user input
-					cmd = exec.Command(task.Cmd, task.Args...) //nosec G204
-				}
-				cmd.Env = os.Environ()
+				//nosec G204 -- Trusted inputs
+				cmd := exec.Command(task.Cmd, finalArgs...)
+				cmd.Env = os.Environ() // Important: Pass the SUDO_ASKPASS env var
 
 				stdout, errOut := cmd.StdoutPipe()
 				if errOut != nil {
@@ -241,15 +257,14 @@ func main() {
 				safeAppendLog("\n=========================================")
 				safeAppendLog("   ALL UPDATES COMPLETED SUCCESSFULLY")
 				safeAppendLog("=========================================")
-				
+
 				newDate := time.Now().Format(timeFormat)
-				
 				if err := saveLastUpdate(newDate); err != nil {
 					safeAppendLog("[WARNING] Could not save 'Last Update' date: " + err.Error())
 				} else {
 					_ = lastUpdateData.Set("Last Successful Update: " + newDate)
 				}
-				
+
 			} else {
 				_ = statusData.Set("Finished with errors.")
 				safeAppendLog("\n=========================================")
@@ -261,7 +276,9 @@ func main() {
 
 	// --- AUTH FLOW ---
 	trySudo := func(password string) bool {
-		// //nosec G204 -- standard sudo command
+		// Verify password using the standard -S (stdin) method first
+		// This is just a check, it doesn't affect the execution method later
+		//nosec G204
 		cmd := exec.Command("sudo", "-S", "-v")
 		cmd.Stdin = strings.NewReader(password + "\n")
 		err := cmd.Run()
@@ -287,12 +304,11 @@ func main() {
 			_ = statusData.Set("Verifying password...")
 
 			if trySudo(password) {
-				password = ""
 				passEntry.SetText("")
-				executeUpdates()
+				executeUpdates(password)
 			} else {
 				_ = statusData.Set("Incorrect password.")
-				dialog.ShowError(fmt.Errorf("Incorrect password. Please try again."), myWindow)
+				dialog.ShowError(fmt.Errorf("incorrect password. Please try again"), myWindow)
 			}
 		}, myWindow)
 
@@ -326,12 +342,11 @@ func main() {
 // --- FILE HELPERS ---
 
 func saveLastUpdate(dateStr string) error {
-	// FIX G306: Changed 0644 to 0600 (Only owner can read/write)
 	return os.WriteFile(historyFile, []byte(dateStr), 0600)
 }
 
 func loadLastUpdate() (string, error) {
-	// //nosec G304 -- path is constructed via filepath.Join/Clean on trusted UserHomeDir
+	//nosec G304
 	data, err := os.ReadFile(historyFile)
 	if err != nil {
 		return "", err
